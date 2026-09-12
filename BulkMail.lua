@@ -861,6 +861,25 @@ function mod:OnInitialize()
     end
 end
 
+local tsmMailWasVisible = false
+
+local function getActiveMailFrame()
+    local api = _G.TSM_API
+    local isTSMVisible = api and api.IsUIVisible and api.IsUIVisible("MAILING")
+
+    if not isTSMVisible then
+        tsmMailWasVisible = false
+        return MailFrame, false
+    end
+
+    if not tsmMailWasVisible then
+        MagicUtil:ResetTSMFrameCache()
+        tsmMailWasVisible = true
+    end
+
+    return MagicUtil:GetMailFrame()
+end
+
 function mod:OnEnable()
     self:RegisterEvent('MAIL_SHOW')
     self:RegisterEvent('MAIL_CLOSED')
@@ -891,8 +910,7 @@ function mod:PLAYER_INTERACTION_MANAGER_FRAME_HIDE(_, type)
 end
 
 function mod:MAIL_SHOW()
-    -- Allow TSM frame detection to re-scan (TSM may create its frame lazily)
-    MagicUtil:ResetTSMFrameCache()
+    tsmMailWasVisible = false
     if not mailIsVisible then
         mailIsVisible = true
         if rulesAltered then rulesCacheBuild() end
@@ -943,7 +961,7 @@ function mod:MAIL_SHOW()
 end
 
 function mod:CheckMailFrameChanged()
-    local mailFrame, isTSM = MagicUtil:GetMailFrame()
+    local mailFrame, isTSM = getActiveMailFrame()
     if mailFrame ~= mod._lastMailFrame then
         mod._lastMailFrame = mailFrame
         if isTSM then
@@ -1796,7 +1814,7 @@ function mod:ShowSendQueueGUI()
     else
         -- Always re-anchor to the current mail frame (may change when TSM toggles)
         -- When TSM is active and inbox is showing, anchor to the right of the inbox
-        local mailFrame, isTSM = MagicUtil:GetMailFrame()
+        local mailFrame, isTSM = getActiveMailFrame()
         tooltip:ClearAllPoints()
         local inboxGUI = BulkMailInbox and BulkMailInbox.inboxGUI
         local inboxToolbar = BulkMailInbox and BulkMailInbox._toolbar
@@ -1894,7 +1912,7 @@ function mod:ShowSendQueueGUI()
         local sizeMode = not mod.db.profile.freePosition and mod.db.profile.sizeMode or "free"
         local mailFrameH
         if sizeMode == "match" or sizeMode == "max" then
-            local mailFrame = MagicUtil:GetMailFrame()
+            local mailFrame = getActiveMailFrame()
             if mailFrame and mailFrame:GetHeight() and mailFrame:GetHeight() > 0 then
                 mailFrameH = mailFrame:GetHeight() / tooltip:GetScale()
             end
