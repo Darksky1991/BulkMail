@@ -454,15 +454,14 @@ local function sendCacheAdd(bag, slot, squelch)
             sendCache[bag][slot] = true;
             numItems = numItems + 1
             shadeBagSlot(bag,slot,true)
-            if not squelch then mod:RefreshSendQueueGUI() end
-            SendMailFrame_CanSend()
+            if not squelch then
+                mod:RefreshSendQueueGUI()
+                SendMailFrame_CanSend()
+            end
             didAdd = true
         elseif not squelch then
             mod:Print(fmt(L["Item cannot be mailed: %s."], GetContainerItemLink(bag, slot)))
         end
-    end
-    if not squelch and didAdd then
-        updateSendCost()
     end
     return didAdd
 end
@@ -480,7 +479,6 @@ local function sendCacheRemove(bag, slot, isBulk)
     end
     if not isBulk then
         mod:RefreshSendQueueGUI()
-        updateSendCost()
         SendMailFrame_CanSend()
     end
 end
@@ -502,7 +500,6 @@ local function bulkToggleBagItem(bag, slot, itemLink)
         end
     end
     mod:RefreshSendQueueGUI()
-    updateSendCost()
     SendMailFrame_CanSend()
 end
 
@@ -523,7 +520,7 @@ end
 -- BulkMail (used for refreshing the list as the destination changes without
 -- clearing the items the user has added manually this session).
 
-local function sendCacheCleanup(autoOnly)
+local function sendCacheCleanup(autoOnly, squelch)
     if sendCache then
         for bag, slots in pairs(sendCache) do
             for slot in pairs(slots) do
@@ -535,34 +532,32 @@ local function sendCacheCleanup(autoOnly)
         end
     end
     cacheLock = false
-    mod:RefreshSendQueueGUI()
-    updateSendCost()
-    SendMailFrame_CanSend()
+    if not squelch then
+        mod:RefreshSendQueueGUI()
+        SendMailFrame_CanSend()
+    end
 end
 
 -- Populate BulkMail's send queue with container slots holding items following
 -- the autosend rules for the current destination (or any destinations
 -- if the destination field is blank).
 local function sendCacheBuild(dest)
-    if not cacheLock then
-        sendCacheCleanup(true)
-        local destLower = dest and dest:lower()
-        -- Check destCache case-insensitively
-        local destHasRules = false
-        if dest ~= '' then
-            for d in pairs(destCache) do
-                if d:lower() == destLower then
-                    destHasRules = true
-                    break
-                end
+    if cacheLock then return end
+
+    sendCacheCleanup(true, true)
+    local destLower = dest and dest:lower()
+    -- Check destCache case-insensitively
+    local destHasRules = false
+    if dest ~= '' then
+        for d in pairs(destCache) do
+            if d:lower() == destLower then
+                destHasRules = true
+                break
             end
         end
-        if BulkMail.db.char.isSink or dest ~= '' and not destHasRules then
-            -- no need to check for an item in the autosend list if this character is a sink or if the destination string doesn't have any rules set
-            mod:RefreshSendQueueGUI()
-            return
-        end
+    end
 
+    if not BulkMail.db.char.isSink and not (dest ~= '' and not destHasRules) then
         for bag, slot, item in bagIter() do
             local target = rulesCacheDest(item)
             if target then
@@ -573,6 +568,7 @@ local function sendCacheBuild(dest)
         end
     end
     mod:RefreshSendQueueGUI()
+    SendMailFrame_CanSend()
 end
 
 -- Organize the send queue by recipient in order to reduce fragmentation of multi-item mails
@@ -999,7 +995,6 @@ BulkMail.PLAYER_ENTERING_WORLD = BulkMail.MAIL_CLOSED  -- MAIL_CLOSED doesn't ge
 
 function mod:MAIL_SEND_SUCCESS()
     if self._sendingBulk then
-        self:RefreshSendQueueGUI()
         -- Small delay to let WoW process the sent mail before loading the next one
         self:ScheduleTimer("Send", 0.1, self._sendCOD)
     end
@@ -1138,13 +1133,15 @@ function mod:MailFrameTab2_OnClick(frame, a1)
 end
 
 function mod:SendMailNameEditBox_OnTextChanged(frame, a1)
-    sendDest = cacheLock and sendDest or SendMailNameEditBox:GetText()
-    sendCacheBuild(SendMailNameEditBox:GetText())
-    -- Sync recipient bar if it wasn't the source of the change
-    if not mod._updatingRecipient and mod._recipientBar and mod._recipientBar.editBox and mod._recipientBar.editBox:GetText() ~= SendMailNameEditBox:GetText() then
-        mod._updatingRecipient = true
-        mod._recipientBar.editBox:SetText(SendMailNameEditBox:GetText())
-        mod._updatingRecipient = nil
+    if not mod._updatingRecipient then
+        sendDest = cacheLock and sendDest or SendMailNameEditBox:GetText()
+        sendCacheBuild(SendMailNameEditBox:GetText())
+        -- Sync recipient bar if it wasn't the source of the change
+        if mod._recipientBar and mod._recipientBar.editBox and mod._recipientBar.editBox:GetText() ~= SendMailNameEditBox:GetText() then
+            mod._updatingRecipient = true
+            mod._recipientBar.editBox:SetText(SendMailNameEditBox:GetText())
+            mod._updatingRecipient = nil
+        end
     end
     return self.hooks[frame].OnTextChanged(frame, a1)
 end
