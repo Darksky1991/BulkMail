@@ -442,7 +442,8 @@ end
 
 -- Add a container slot to BulkMail's send queue.
 sendCache = {}
-local function sendCacheAdd(bag, slot, squelch)
+local AUTO_ADDED = {}
+local function sendCacheAdd(bag, slot, squelch, automatic)
     -- convert to (bag, slot, squelch) if called as (frame, squelch)
     if type(slot) ~= 'number' then
         bag, slot, squelch = bag:GetParent():GetID(), bag:GetID(), slot
@@ -451,7 +452,7 @@ local function sendCacheAdd(bag, slot, squelch)
     if GetContainerItemInfo(bag, slot) and not (sendCache[bag] and sendCache[bag][slot]) then
         if isItemMailable(bag, slot) then
             sendCache[bag] = sendCache[bag] or new()
-            sendCache[bag][slot] = true;
+            sendCache[bag][slot] = automatic and AUTO_ADDED or true;
             numItems = numItems + 1
             shadeBagSlot(bag,slot,true)
             if not squelch then
@@ -489,13 +490,19 @@ local function bulkToggleBagItem(bag, slot, itemLink)
     if not itemLink then return end
     local itemId = linkToId(itemLink)
     local shouldRemove =  sendCache and sendCache[bag] and sendCache[bag][slot]
+    local addLimit = math.max(0, math.floor(tonumber(mod.db.global.bulkAddLimit) or 0))
+    local added = 0
     mod:Print(fmt(L["Attempting to %s all %s."], shouldRemove and L["remove"] or L["add"], itemLink))
     for addlBag, addlSlot, item in bagIter() do
         if linkToId(item) == itemId then
             if shouldRemove then
                 sendCacheRemove(addlBag, addlSlot, true)
-            elseif not sendCacheAdd(addlBag, addlSlot, true) then
-                mod:Print(fmt(L["Item cannot be mailed: %s."], GetContainerItemLink(addlBag, addlSlot)))
+            elseif addLimit == 0 or added < addLimit then
+                if sendCacheAdd(addlBag, addlSlot, true) then
+                    added = added + 1
+                else
+                    mod:Print(fmt(L["Item cannot be mailed: %s."], GetContainerItemLink(addlBag, addlSlot)))
+                end
             end
         end
     end
@@ -524,8 +531,7 @@ local function sendCacheCleanup(autoOnly, squelch)
     if sendCache then
         for bag, slots in pairs(sendCache) do
             for slot in pairs(slots) do
-                local item = GetContainerItemLink(bag, slot)
-                if autoOnly ~= true or rulesCacheDest(item) then
+                if autoOnly ~= true or slots[slot] == AUTO_ADDED then
                     sendCacheRemove(bag, slot, true)
                 end
             end
@@ -558,11 +564,17 @@ local function sendCacheBuild(dest)
     end
 
     if not BulkMail.db.char.isSink and not (dest ~= '' and not destHasRules) then
+        local resolvedDestinations = {}
         for bag, slot, item in bagIter() do
-            local target = rulesCacheDest(item)
+            local itemId = linkToId(item)
+            local target = resolvedDestinations[itemId]
+            if target == nil then
+                target = rulesCacheDest(item) or false
+                resolvedDestinations[itemId] = target
+            end
             if target then
                 if dest == '' or target:lower() == destLower then
-                    sendCacheAdd(bag, slot, true)
+                    sendCacheAdd(bag, slot, true, true)
                 end
             end
         end
@@ -645,6 +657,9 @@ function mod:OnInitialize()
     _convertBulkMail2DB = nil
 
     self.db = DB:New("BulkMail3DB", {
+        global = {
+            bulkAddLimit = 0,
+        },
         factionrealm = {
             autoSendRules = {
                 ['*'] = {
@@ -665,7 +680,6 @@ function mod:OnInitialize()
             },
         },
         profile = {
-            sizeMode = "free",
             freePosition = false,
             savedPos = nil,
         },
@@ -787,20 +801,6 @@ function mod:OnInitialize()
                 values = itemQualities,
                 get = function() return self.db.char.minItemLevelMisc  end,
                 set = function(args, v) self.db.char.minItemLevelMisc = v end,
-            },
-            sizeMode = {
-                name = L["Window Size"],
-                type = 'select',
-                desc = L["How the window height is determined. Match sets height to mail frame. Max limits height to mail frame. Free sizes to content."],
-                values = {
-                    free = L["Free"],
-                    match = L["Match Mail Frame"],
-                    max = L["Max Mail Frame"],
-                },
-                get = function() return self.db.profile.sizeMode end,
-                set = function(_, v) self.db.profile.sizeMode = v mod:RefreshSendQueueGUI() end,
-                disabled = function() return self.db.profile.freePosition end,
-                order = 2500,
             },
             freePosition = {
                 name = L["Free Position"],
@@ -995,6 +995,9 @@ BulkMail.PLAYER_ENTERING_WORLD = BulkMail.MAIL_CLOSED  -- MAIL_CLOSED doesn't ge
 
 function mod:MAIL_SEND_SUCCESS()
     if self._sendingBulk then
+        self._sendRemaining = math.max(0, (self._sendRemaining or 0) - (self._pendingSendCount or 0))
+        self._pendingSendCount = 0
+        self:UpdateSendQueueStatus()
         -- Small delay to let WoW process the sent mail before loading the next one
         self:ScheduleTimer("Send", 0.1, self._sendCOD)
     end
@@ -1086,21 +1089,30 @@ function mod:SetItemRef(link, ...)
 end
 
 function mod:SendMailMailButton_OnClick(frame, a1)
-    cacheLock = true
-    -- Commit recipient bar if it has uncommitted text
-    if mod._recipientBar and mod._recipientBar.editBox then
+    -- Require Enter to confirm recipient changes before sending.
+    if mod._recipientBar and mod._recipientBar:IsShown() and mod._recipientBar.editBox then
         local barText = mod._recipientBar.editBox:GetText()
-        if barText and barText ~= "" then
-            mod._updatingRecipient = true
-            SendMailNameEditBox:SetText(barText)
-            mod._updatingRecipient = nil
+        if barText ~= nil and barText ~= SendMailNameEditBox:GetText() then
+            mod._recipientBar.editBox:SetFocus()
+            return
         end
     end
+    cacheLock = true
     sendDest = SendMailNameEditBox:GetText()
     self._sendCOD = SendMailCODButton:GetChecked() and MoneyInputFrame_GetCopper(SendMailMoney)
     if GetSendMailItem(1) or sendCache and next(sendCache) then
         organizeSendCache()
+        local sendTotal = 0
+        if destSendCache then
+            for _, bagslots in pairs(destSendCache) do
+                sendTotal = sendTotal + #bagslots
+            end
+        end
+        self._sendTotal = sendTotal
+        self._sendRemaining = sendTotal
+        self._pendingSendCount = 0
         self._sendingBulk = true
+        self:UpdateSendQueueStatus()
         self:Send(self._sendCOD)
     else
         if SendMailSendMoneyButton:GetChecked() and MoneyInputFrame_GetCopper(SendMailMoney) and SendMailSubjectEditBox:GetText() == '' and (not sendCache or not next(sendCache)) then
@@ -1190,11 +1202,14 @@ function mod:Send(cod)
     if destSendCache and next(destSendCache) then
         local dest, bagslots = next(destSendCache)
         local bag, slot
+        local attachmentCount = 0
         for i=1, min(self.db.char.attachMulti and ATTACHMENTS_MAX_SEND or 1, #bagslots) do
             bag, slot = unpack(tremove(bagslots))
             PickupContainerItem(bag, slot)
             ClickSendMailItemButton(i)
+            attachmentCount = attachmentCount + 1
         end
+        self._pendingSendCount = attachmentCount
         destSendCache[dest] = next(bagslots) and bagslots or del(bagslots)
 
         SendMailSubjectEditBox:SetText(SendMailSubjectEditBox:GetText()..suffix)
@@ -1212,6 +1227,9 @@ function mod:Send(cod)
         SendMailNameEditBox:SetText('')
         sendDest = ''
         self._sendingBulk = false
+        self._sendTotal = nil
+        self._sendRemaining = nil
+        self._pendingSendCount = nil
         return sendCacheCleanup()
     end
 end
@@ -1220,6 +1238,10 @@ function mod:StopBulkSend()
     cacheLock = false
     self._sendingBulk = false
     self._sendCOD = nil
+    self._sendTotal = nil
+    self._sendRemaining = nil
+    self._pendingSendCount = nil
+    self:UpdateSendQueueStatus()
 end
 
 -- Send the container slot's item immediately to its autosend destination
@@ -1681,6 +1703,10 @@ local function onSendClick()
     if sendCache then mod:SendMailMailButton_OnClick() end
 end
 
+local SEND_QUEUE_CONTROLS_HEIGHT = 166
+local SEND_QUEUE_GAP = 4
+local SEND_QUEUE_MIN_WIDTH = 330
+
 function mod:HideSendQueueGUI()
     _QTipClose(BulkMail.sendQueueTooltip)
     BulkMail.sendQueueTooltip = nil
@@ -1697,30 +1723,103 @@ function mod:RefreshSendQueueGUI()
     updateSendCost()
 end
 
-local function _createOrAttachRecipientBar(tooltip)
+function mod:UpdateSendQueueStatus()
+    local bar = self._recipientBar
+    if not bar then return end
+
+    if bar.statusText then
+        if self._sendingBulk and self._sendTotal then
+            bar.statusText:SetText(fmt(L["Remaining: %d / Total: %d"], self._sendRemaining or 0, self._sendTotal))
+        else
+            bar.statusText:SetText(fmt(L["Items: %d"], numItems or 0))
+        end
+    end
+
+    local hasItems = sendCache and next(sendCache) ~= nil
+    if bar.clearButton then bar.clearButton:SetEnabled(hasItems and not self._sendingBulk) end
+    if bar.sendButton then
+        local canSend = not self._sendingBulk and hasItems and SendMailMailButton:IsEnabled() and SendMailMailButton:IsEnabled() ~= 0
+        bar.sendButton:SetEnabled(canSend and true or false)
+    end
+end
+
+local function commitBulkAddLimit(editBox)
+    local limit = math.max(0, math.floor(tonumber(editBox:GetText()) or 0))
+    mod.db.global.bulkAddLimit = limit
+    editBox:SetText(tostring(limit))
+    editBox:ClearFocus()
+end
+
+local function commitRecipient(editBox)
+    local destination = editBox:GetText()
+    mod._updatingRecipient = true
+    SendMailNameEditBox:SetText(destination)
+    mod._updatingRecipient = nil
+    sendDest = destination
+    sendCacheBuild(destination)
+end
+
+local function createTextButton(parent, text, onClick)
+    local button = CreateFrame("Button", nil, parent)
+    button:SetHeight(20)
+    button:SetNormalFontObject(GameFontNormal)
+    button:SetDisabledFontObject(GameFontDisable)
+    button:SetHighlightFontObject(GameFontHighlight)
+    button:SetText(text)
+    button:SetScript("OnClick", onClick)
+    return button
+end
+
+local function _createOrAttachRecipientBar()
     local bar = mod._recipientBar
     if not bar then
-        local template = (TooltipBackdropTemplateMixin and "TooltipBackdropTemplate") or (BackdropTemplateMixin and "BackdropTemplate")
+        local template = (BackdropTemplateMixin and "BackdropTemplate") or nil
         bar = CreateFrame("Frame", nil, UIParent, template)
-        bar:SetHeight(30)
+        bar:SetHeight(SEND_QUEUE_CONTROLS_HEIGHT)
+        bar:SetWidth(SEND_QUEUE_MIN_WIDTH)
 
-        if TooltipBackdropTemplateMixin and GameTooltip.layoutType then
-            bar.layoutType = GameTooltip.layoutType
-            bar.NineSlice:SetCenterColor(GameTooltip.NineSlice:GetCenterColor())
-            bar.NineSlice:SetBorderColor(GameTooltip.NineSlice:GetBorderColor())
-        elseif bar.SetBackdrop then
-            local backdrop = GameTooltip:GetBackdrop()
-            bar:SetBackdrop(backdrop)
-            if backdrop then
-                bar:SetBackdropColor(GameTooltip:GetBackdropColor())
-                bar:SetBackdropBorderColor(GameTooltip:GetBackdropBorderColor())
+        bar:SetFrameStrata("FULLSCREEN")
+        bar:SetClampedToScreen(true)
+        bar:SetMovable(true)
+        bar:RegisterForDrag("LeftButton")
+        bar:SetScript("OnDragStart", bar.StartMoving)
+        bar:SetScript("OnDragStop", function(self)
+            self:StopMovingOrSizing()
+            if mod.db.profile.freePosition then
+                local point, _, relPoint, x, y = self:GetPoint()
+                mod.db.profile.savedPos = { point = point, relPoint = relPoint, x = x, y = y }
             end
+        end)
+        if bar.SetBackdrop then
+            bar:SetBackdrop({
+                bgFile = "Interface\\Buttons\\WHITE8X8",
+                edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                tile = true, tileSize = 8, edgeSize = 12,
+                insets = { left = 3, right = 3, top = 3, bottom = 3 },
+            })
+            bar:SetBackdropColor(0.03, 0.03, 0.03, 0.88)
+            bar:SetBackdropBorderColor(0.55, 0.55, 0.55, 1)
         end
+
+        local clearButton = createTextButton(bar, L["Clear"], function() sendCacheCleanup() end)
+        clearButton:SetPoint("TOPLEFT", bar, "TOPLEFT", 8, -6)
+        clearButton:SetWidth(48)
+        bar.clearButton = clearButton
+
+        local sendButton = createTextButton(bar, L["Send"], onSendClick)
+        sendButton:SetPoint("LEFT", clearButton, "RIGHT", 4, 0)
+        sendButton:SetWidth(48)
+        bar.sendButton = sendButton
+
+        local closeButton = createTextButton(bar, L["Close"], function() mod:HideSendQueueGUI() end)
+        closeButton:SetPoint("TOPRIGHT", bar, "TOPRIGHT", -8, -6)
+        closeButton:SetWidth(48)
+        bar.closeButton = closeButton
 
         local label = bar:CreateFontString(nil, nil, "GameFontNormal")
         label:SetTextColor(1, 210/255, 0, 1)
         label:SetText(L["To"]..": ")
-        label:SetPoint("LEFT", bar, "LEFT", 8, 0)
+        label:SetPoint("TOPLEFT", bar, "TOPLEFT", 8, -35)
 
         local editBox = CreateFrame("EditBox", "BulkMailRecipientEditBox", bar, "AutoCompleteEditBoxTemplate,InputBoxTemplate")
         editBox:SetHeight(20)
@@ -1733,35 +1832,79 @@ local function _createOrAttachRecipientBar(tooltip)
 
         editBox:SetScript("OnTextChanged", function(self, userInput)
             AutoCompleteEditBox_OnTextChanged(self, userInput)
-            if mod._updatingRecipient then return end
-            mod._updatingRecipient = true
-            SendMailNameEditBox:SetText(self:GetText())
-            mod._updatingRecipient = nil
-            sendDest = self:GetText()
-            sendCacheBuild(sendDest)
         end)
         editBox:SetScript("OnTabPressed", function(self)
             AutoCompleteEditBox_OnTabPressed(self)
         end)
         editBox:SetScript("OnEditFocusLost", function(self)
             AutoCompleteEditBox_OnEditFocusLost(self)
-            mod._updatingRecipient = true
-            SendMailNameEditBox:SetText(self:GetText())
-            mod._updatingRecipient = nil
         end)
         editBox:SetScript("OnEnterPressed", function(self)
-            if not AutoCompleteEditBox_OnEnterPressed(self) then
-                mod._updatingRecipient = true
-                SendMailNameEditBox:SetText(self:GetText())
-                mod._updatingRecipient = nil
-                self:ClearFocus()
-            end
+            AutoCompleteEditBox_OnEnterPressed(self)
+            commitRecipient(self)
+            self:ClearFocus()
         end)
         editBox:SetScript("OnEscapePressed", function(self)
             if not AutoCompleteEditBox_OnEscapePressed(self) then
                 self:ClearFocus()
             end
         end)
+
+        local hint1 = bar:CreateFontString(nil, nil, "GameFontNormalSmall")
+        hint1:SetText(L["Alt-Right Click item to add/remove."])
+        hint1:SetPoint("TOPLEFT", bar, "TOPLEFT", 8, -61)
+
+        local hint2 = bar:CreateFontString(nil, nil, "GameFontNormalSmall")
+        hint2:SetText(L["Alt-Left Click item to bulk add/remove."])
+        hint2:SetPoint("TOPLEFT", bar, "TOPLEFT", 8, -77)
+
+        local dropArea = CreateFrame("Button", nil, bar, template)
+        dropArea:SetPoint("TOPLEFT", bar, "TOPLEFT", 8, -96)
+        dropArea:SetPoint("TOPRIGHT", bar, "TOPRIGHT", -8, -96)
+        dropArea:SetHeight(38)
+        if dropArea.SetBackdrop then
+            dropArea:SetBackdrop({
+                bgFile = "Interface\\Buttons\\WHITE8X8",
+                edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                edgeSize = 10,
+                insets = { left = 3, right = 3, top = 3, bottom = 3 },
+            })
+            dropArea:SetBackdropColor(0, 0, 0, 0.5)
+            dropArea:SetBackdropBorderColor(0.55, 0.55, 0.55, 1)
+        end
+        local dropShadow = dropArea:CreateTexture(nil, "BACKGROUND")
+        dropShadow:SetPoint("TOPLEFT", dropArea, "TOPLEFT", 4, -4)
+        dropShadow:SetPoint("BOTTOMRIGHT", dropArea, "BOTTOMRIGHT", -4, 4)
+        dropShadow:SetColorTexture(0, 0, 0, 0.25)
+        local dropLabel = dropArea:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        dropLabel:SetPoint("CENTER")
+        dropLabel:SetText(L["Drop items here for Sending"])
+        dropArea:SetScript("OnClick", onDropClick)
+        dropArea:SetScript("OnReceiveDrag", onDropClick)
+        bar.dropArea = dropArea
+
+        local statusText = bar:CreateFontString(nil, nil, "GameFontNormalSmall")
+        statusText:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 8, 9)
+        bar.statusText = statusText
+
+        local limitEditBox = CreateFrame("EditBox", nil, bar, "InputBoxTemplate")
+        limitEditBox:SetSize(46, 20)
+        limitEditBox:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", -8, 5)
+        limitEditBox:SetAutoFocus(false)
+        limitEditBox:SetNumeric(true)
+        limitEditBox:SetMaxLetters(4)
+        limitEditBox:SetText(tostring(mod.db.global.bulkAddLimit or 0))
+        limitEditBox:SetScript("OnEnterPressed", commitBulkAddLimit)
+        limitEditBox:SetScript("OnEditFocusLost", commitBulkAddLimit)
+        limitEditBox:SetScript("OnEscapePressed", function(self)
+            self:SetText(tostring(mod.db.global.bulkAddLimit or 0))
+            self:ClearFocus()
+        end)
+        bar.limitEditBox = limitEditBox
+
+        local limitLabel = bar:CreateFontString(nil, nil, "GameFontNormalSmall")
+        limitLabel:SetText(L["Bulk limit"]..":")
+        limitLabel:SetPoint("RIGHT", limitEditBox, "LEFT", -5, 0)
 
         bar.editBox = editBox
         bar:EnableMouse(true)
@@ -1776,11 +1919,9 @@ local function _createOrAttachRecipientBar(tooltip)
         mod._updatingRecipient = nil
     end
 
-    bar:ClearAllPoints()
-    bar:SetParent(tooltip)
-    bar:SetPoint("TOPLEFT", tooltip, "BOTTOMLEFT", 0, 4)
-    bar:SetPoint("TOPRIGHT", tooltip, "BOTTOMRIGHT", 0, 4)
+    bar:SetParent(UIParent)
     bar:Show()
+    return bar
 end
 
 function mod:ShowSendQueueGUI()
@@ -1788,47 +1929,15 @@ function mod:ShowSendQueueGUI()
     if not tooltip then
         tooltip = QTIP:Acquire("BulkMail3SendQueueTooltip")
         tooltip:EnableMouse(true)
-        tooltip:SetScript("OnDragStart", tooltip.StartMoving)
-        tooltip:SetScript("OnDragStop", function()
-            tooltip:StopMovingOrSizing()
-            if mod.db.profile.freePosition then
-                local point, _, relPoint, x, y = tooltip:GetPoint()
-                mod.db.profile.savedPos = { point = point, relPoint = relPoint, x = x, y = y }
-            end
-        end)
-        tooltip:RegisterForDrag("LeftButton")
-        tooltip:SetMovable(true)
         tooltip:SetColumnLayout(2, "LEFT", "RIGHT")
         self.sendQueueTooltip = tooltip
     else
         tooltip:Clear()
     end
-    -- Position the send queue
-    if mod.db.profile.freePosition and mod.db.profile.savedPos then
-        local saved = mod.db.profile.savedPos
-        tooltip:ClearAllPoints()
-        tooltip:SetPoint(saved.point, UIParent, saved.relPoint, saved.x, saved.y)
-    else
-        -- Always re-anchor to the current mail frame (may change when TSM toggles)
-        -- When TSM is active and inbox is showing, anchor to the right of the inbox
-        local mailFrame, isTSM = getActiveMailFrame()
-        tooltip:ClearAllPoints()
-        local inboxGUI = BulkMailInbox and BulkMailInbox.inboxGUI
-        local inboxToolbar = BulkMailInbox and BulkMailInbox._toolbar
-        if isTSM and inboxGUI and inboxGUI:IsShown() then
-            local anchor = inboxToolbar and inboxToolbar:IsShown() and inboxToolbar or inboxGUI
-            tooltip:SetPoint("TOPLEFT", anchor, "TOPRIGHT", 5, 0)
-        elseif isTSM then
-            tooltip:SetPoint("TOPLEFT", mailFrame, "TOPRIGHT", 5, 0)
-        else
-            tooltip:SetPoint("TOPLEFT", MailFrame, "TOPRIGHT", 5, 0)
-        end
-    end
 
     local y = tooltip:AddHeader();
-    tooltip:SetCell(y, 1, L["Item Send Queue"], tooltip:GetFont(), "CENTER", 2)
-
-    tooltip:AddLine(" ")
+    tooltip:SetCell(y, 1, L["Item Send Queue"], tooltip:GetFont(), "CENTER", 2, nil, nil, nil, nil, SEND_QUEUE_MIN_WIDTH - 12)
+    local displayedDestinations = {}
     if sendCache and next(sendCache) then
         local itemLink, itemText, texture, qty, info
         for bag, slots in pairs(sendCache) do
@@ -1858,7 +1967,12 @@ function mod:ShowSendQueueGUI()
                     end)
                     local recipient
                     if sendDest == '' or not sendDest then
-                        recipient = (rulesCacheDest(itemLink) or self.db.char.defaultDestination)
+                        local itemId = linkToId(itemLink)
+                        recipient = itemId and displayedDestinations[itemId]
+                        if recipient == nil then
+                            recipient = rulesCacheDest(itemLink) or self.db.char.defaultDestination or false
+                            if itemId then displayedDestinations[itemId] = recipient end
+                        end
                         if not recipient or strlen(recipient) == 0 then
                             recipient = color(L["Missing"], "ff0000")
                         else
@@ -1874,57 +1988,44 @@ function mod:ShowSendQueueGUI()
     else
         _addIndentedCell(tooltip, color(L["No items selected"], "ffd200"), 5)
     end
-
-    tooltip:AddLine(" ")
-
-    local y = tooltip:AddLine();
-    tooltip:SetCell(y, 1, color(L["Drop items here for Sending"], "ffd200"), tooltip:GetFont(), "CENTER", 2)
-    tooltip:SetLineScript(y, "OnReceiveDrag", onDropClick)
-    tooltip:SetLineScript(y, "OnMouseUp", onDropClick)
-    tooltip:AddLine(" ")
-
-    if sendCache and next(sendCache) then
-        _addIndentedCell(tooltip, color(L["Clear"], "ffd200"), 5, sendCacheCleanup)
-        if SendMailMailButton:IsEnabled() and SendMailMailButton:IsEnabled() ~= 0 then
-            _addIndentedCell(tooltip, color(L["Send"], "ffd200"), 5, onSendClick)
-        else
-            _addIndentedCell(tooltip, color(L["Send"], "7f7f7f"), 5)
-        end
-    else
-        _addIndentedCell(tooltip, color(L["Clear"], "7f7f7f"), 5)
-        _addIndentedCell(tooltip, color(L["Send"],  "7f7f7f"), 5)
-    end
-    tooltip:AddLine(" ")
-
-    _addIndentedCell(tooltip, color(L["Close"], "ffd200"), 5, BulkMail.HideSendQueueGUI, BulkMail)
-    y = tooltip:AddLine(" ")
-    y = tooltip:AddLine(L["Alt-Right Click item to add/remove."])
-    y = tooltip:AddLine(L["Alt-Left Click item to bulk add/remove."])
     tooltip:SetFrameStrata("FULLSCREEN")
     tooltip:SetClampedToScreen(true)
-    _createOrAttachRecipientBar(tooltip)
+
+    local bar = _createOrAttachRecipientBar()
+    local mailFrame, isTSM = getActiveMailFrame()
+    bar:ClearAllPoints()
+    if mod.db.profile.freePosition and mod.db.profile.savedPos then
+        local saved = mod.db.profile.savedPos
+        bar:SetPoint(saved.point, UIParent, saved.relPoint, saved.x, saved.y)
+    else
+        local inboxGUI = BulkMailInbox and BulkMailInbox.inboxGUI
+        local inboxToolbar = BulkMailInbox and BulkMailInbox._toolbar
+        if isTSM and inboxGUI and inboxGUI:IsShown() then
+            local anchor = inboxToolbar and inboxToolbar:IsShown() and inboxToolbar or inboxGUI
+            bar:SetPoint("TOPLEFT", anchor, "TOPRIGHT", 5, 0)
+        elseif isTSM then
+            bar:SetPoint("TOPLEFT", mailFrame, "TOPRIGHT", 5, 0)
+        else
+            bar:SetPoint("TOPLEFT", MailFrame, "TOPRIGHT", 5, 0)
+        end
+    end
+
+    tooltip:ClearAllPoints()
+    tooltip:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, -SEND_QUEUE_GAP)
     tooltip:Show()
     -- UpdateScrolling needs valid bounds, so call after Show()
     if tooltip:GetTop() then
-        local sizeMode = not mod.db.profile.freePosition and mod.db.profile.sizeMode or "free"
-        local mailFrameH
-        if sizeMode == "match" or sizeMode == "max" then
-            local mailFrame = getActiveMailFrame()
-            if mailFrame and mailFrame:GetHeight() and mailFrame:GetHeight() > 0 then
-                mailFrameH = mailFrame:GetHeight() / tooltip:GetScale()
-            end
-        end
-
-        if mailFrameH and (sizeMode == "match" or sizeMode == "max") then
-            tooltip:UpdateScrolling(mailFrameH)
-        else
-            tooltip:UpdateScrolling(UIParent:GetHeight() / tooltip:GetScale() * 0.8)
-        end
-
-        if sizeMode == "match" and mailFrameH then
-            tooltip:SetHeight(mailFrameH)
-        end
+        local mailFrameH = mailFrame and mailFrame:GetHeight() and mailFrame:GetHeight() / tooltip:GetScale()
+        local totalHeight = mailFrameH and mailFrameH > 0 and mailFrameH or UIParent:GetHeight() / tooltip:GetScale() * 0.8
+        local queueHeight = math.max(80, totalHeight - SEND_QUEUE_CONTROLS_HEIGHT - SEND_QUEUE_GAP)
+        tooltip:UpdateScrolling(queueHeight)
+        tooltip:SetHeight(queueHeight)
     end
+
+    local width = math.max(SEND_QUEUE_MIN_WIDTH, tooltip:GetWidth())
+    bar:SetWidth(width)
+    tooltip:SetWidth(width)
+    self:UpdateSendQueueStatus()
 end
 
 
