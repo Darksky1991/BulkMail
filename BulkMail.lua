@@ -34,7 +34,9 @@ local tconcat = table.concat
 local fmt = string.format
 local ClickSendMailItemButton = ClickSendMailItemButton
 
-local GetItemInfo = GetItemInfo
+local GetItemInfo = GetItemInfo or (C_Item and C_Item.GetItemInfo)
+local GetItemSubClassInfo = GetItemSubClassInfo or (C_Item and C_Item.GetItemSubClassInfo)
+local IsEquippableItem = IsEquippableItem or (C_Item and C_Item.IsEquippableItem)
 local GetSendMailItem = GetSendMailItem
 local GetSendMailItemLink = GetSendMailItemLink
 local GetSendMailPrice = GetSendMailPrice
@@ -58,8 +60,27 @@ local DressUpItemLink = DressUpItemLink
 local GetAddOnInfo = GetAddOnInfo or C_AddOns.GetAddOnInfo
 local GetAddOnMetadata = GetAddOnMetadata or C_AddOns.GetAddOnMetadata
 local GetAuctionItemSubClasses = (C_AuctionHouse and C_AuctionHouse.GetAuctionItemSubClasses) or CompatGetAuctionItemSubClasses
+local GetItemClassInfo = GetItemClassInfo or (C_Item and C_Item.GetItemClassInfo)
 local GetNumAddOns = GetNumAddOns  or C_AddOns.GetNumAddOns
 local LoadAddOn = LoadAddOn or C_AddOns.LoadAddOn
+
+-- Is this rule destination the character currently being played?
+-- UnitName('player') returns only the first word of a two-part character name on
+-- WoW: Forever, so a rule for "Firstname Surname" is compared against
+-- "Firstname", the guard passes, and mail is queued to the sender. GetUnitName
+-- returns the full name there; it is feature-detected for older clients.
+local function isCurrentCharacter(dest)
+    if type(dest) ~= 'string' or dest == '' then return false end
+    local want = dest:lower()
+    local me = UnitName('player')
+    if type(me) == 'string' and me ~= '' and want == me:lower() then return true end
+    if GetUnitName then
+        local full = GetUnitName('player')
+        if type(full) == 'string' and full ~= '' and want == full:lower() then return true end
+    end
+    return false
+end
+
 local NUM_CONTAINER_FRAMES = NUM_CONTAINER_FRAMES
 local MailFrame = MailFrame
 local MailFrameTab1 = MailFrameTab1
@@ -304,7 +325,7 @@ local function rulesCacheDest(item)
     end
     for dest, rules in pairs(rulesCache) do
         local canddest
-        if string.lower(dest) ~= string.lower(UnitName('player')) and (rules[itemID] or
+        if not isCurrentCharacter(dest) and (rules[itemID] or
                 (itype and rules[itype] and rules[itype][isubtype]) or
                 (iclass and rules[iclass] and rules[iclass][isubclass])) then
             canddest = dest
@@ -1595,6 +1616,8 @@ function mod:OpenEditTooltipGUI(parentframe)
     local tooltip = BulkMail.editQueueTooltip
     if not tooltip then
         tooltip = QTIP:Acquire("BulkMail3EditQueueTooltip")
+        -- forget the tooltip if anything else releases it, so we never reuse a released one
+        tooltip.OnRelease = function() BulkMail.editQueueTooltip = nil end
         tooltip:EnableMouse(true)
         tooltip:SetScript("OnDragStart", function(this) menuFrame = menuFrame and menuFrame:Release() tooltip.StartMoving(this) end)
         tooltip:SetScript("OnDragStop", tooltip.StopMovingOrSizing)
@@ -1928,6 +1951,7 @@ function mod:ShowSendQueueGUI()
     local tooltip = BulkMail.sendQueueTooltip
     if not tooltip then
         tooltip = QTIP:Acquire("BulkMail3SendQueueTooltip")
+        tooltip.OnRelease = function() BulkMail.sendQueueTooltip = nil end
         tooltip:EnableMouse(true)
         tooltip:SetColumnLayout(2, "LEFT", "RIGHT")
         self.sendQueueTooltip = tooltip
