@@ -17,7 +17,6 @@ L["Auto Send Commands"] = true
 L["AutoSend Options"] = true
 L["AutoSend Rules"] = true
 L["Bulk Mail"] = true
-L["Bulk limit"] = true
 L["BulkMail - Confirm removal of destination"] = true
 L["Cancel"] = true
 L["Cannot determine the item clicked."] = true
@@ -44,13 +43,6 @@ L["Hint: Click to show the AutoSend Rules editor."] = true
 L["Include"] = true
 L["Item cannot be mailed: %s."] = true
 L["ItemID(s)"] = true
-<<<<<<< HEAD
-L["Items from Bags"] = true
-L["Items: %d"] = true
-L["Items to be sent (Alt-Click to add/remove):"] = true
-L["Mailable items in your bags."] = true
-=======
->>>>>>> a84ffda4acfc9446c6606c0939e4d3c8eddfe8ed
 L["Middle click to open the config panel."] = true
 L["Missing"] = true
 L["New Destination"] = true
@@ -59,12 +51,9 @@ L["No items selected"] = true
 L["None"] = true
 L["Periodic Table Set"] = true
 L["remove"] = true
-<<<<<<< HEAD
-L["Remove all rules corresponding to a particular destination."] = true
-L["Remove Destination"] = true
+L["Bulk limit"] = true
+L["Items: %d"] = true
 L["Remaining: %d / Total: %d"] = true
-=======
->>>>>>> a84ffda4acfc9446c6606c0939e4d3c8eddfe8ed
 L["Right click to open the config menu."] = true
 L["Send"] = true
 L["Send cancelled."] = true

@@ -5,7 +5,7 @@
 ## Title: Bulk Mail
 ## Notes: Bulk mail sending made really easy
 ## Notes-ruRU: BulkMail - отсылку почты делает на много легче
-## Version: @project-version@
+## Version: 20261208.1
 ## Author: NeoTron
 ## IconTexture: Interface\Icons\INV_Letter_15
 ## X-Credits: hyperactiveChipmunk, Kemayo, Kergoth, Bigzero, Tekkub, Mikk (icon)

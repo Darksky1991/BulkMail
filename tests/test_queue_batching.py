@@ -68,7 +68,7 @@ class QueueBatchingTests(unittest.TestCase):
             end
             """
         )
-        chunk = extract("sendCache = {}", "-- Organize the send queue")
+        chunk = extract("local userExcluded = {}", "-- Organize the send queue")
         api = lua.execute(
             chunk
             + """
@@ -270,6 +270,7 @@ class RecipientAndSendingTests(unittest.TestCase):
                 SetDisabledFontObject = noop,
                 SetHighlightFontObject = noop,
                 SetEnabled = noop,
+                SetChecked = noop,
                 SetNumeric = noop,
                 SetMaxLetters = noop,
                 SetScript = function(self, name, callback)
@@ -282,12 +283,14 @@ class RecipientAndSendingTests(unittest.TestCase):
                 HasFocus = function() return true end,
                 ClearFocus = noop,
             }
-            function CreateFrame()
+            function CreateFrame(frameType)
                 local frame = { scripts = {}, text = "" }
                 for name, method in pairs(frameMethods) do frame[name] = method end
+                if frameType == "CheckButton" then frame.Text = fontString end
                 return frame
             end
             mod = { db = { global = { bulkAddLimit = 0 }, profile = {} } }
+            function mod:ApplyRecipientAutoComplete() end
             """
         )
         lua.globals().autocompleteResult = autocomplete_result
@@ -398,17 +401,19 @@ class RecipientAndSendingTests(unittest.TestCase):
             numItems = 1
 
             SendMailNameEditBox = { text = "NativeRecipient" }
+            SendMailMailButton = {}
+            SendMailSubjectEditBox = { GetText = function() return "" end }
             function SendMailNameEditBox:GetText() return self.text end
             SendMailCODButton = { GetChecked = function() return false end }
             SendMailMoney = {}
             function MoneyInputFrame_GetCopper() return 0 end
-            function GetSendMailItem() return nil end
+            function firstSendMailItemSlot() return nil end
             function organizeSendCache()
                 destSendCache = { NativeRecipient = { { 0, 1 } } }
             end
 
             mod = {
-                db = { char = {} },
+                db = { char = {}, profile = { blizzardSendsQueue = true } },
                 _recipientBar = {
                     IsShown = function() return false end,
                     editBox = {
@@ -430,7 +435,7 @@ class RecipientAndSendingTests(unittest.TestCase):
             )
         )
 
-        lua.globals().mod.SendMailMailButton_OnClick(lua.globals().mod, None, None)
+        lua.globals().mod.SendMailMailButton_OnClick(lua.globals().mod, lua.globals().SendMailMailButton, None)
 
         self.assertEqual(lua.globals().mod["sendCalls"], 1)
         self.assertEqual(lua.globals().mod["_recipientBar"]["editBox"]["focusCalls"], 0)
@@ -446,12 +451,14 @@ class RecipientAndSendingTests(unittest.TestCase):
             numItems = 2
 
             SendMailNameEditBox = { text = "" }
+            SendMailMailButton = {}
+            SendMailSubjectEditBox = { GetText = function() return "" end }
             function SendMailNameEditBox:GetText() return self.text end
             function SendMailNameEditBox:SetText(text) self.text = text end
             SendMailCODButton = { GetChecked = function() return false end }
             SendMailMoney = {}
             function MoneyInputFrame_GetCopper() return 0 end
-            function GetSendMailItem() return nil end
+            function firstSendMailItemSlot() return nil end
             function organizeSendCache()
                 destSendCache = { Recipient = { { 0, 1 } } }
             end
@@ -513,9 +520,9 @@ class RecipientAndSendingTests(unittest.TestCase):
         lua.globals().mod.SendMailNameEditBox_OnTextChanged(lua.globals().mod, lua.globals().frame, None)
 
         self.assertEqual(lua.globals().buildCalls, 0)
-        self.assertEqual(lua.globals().originalCalls, 1)
+        self.assertEqual(lua.globals().originalCalls, 0)
 
-    def test_mail_success_schedules_next_send_without_rebuilding_queue(self):
+    def test_mail_success_waits_for_attachment_slots_without_rebuilding_queue(self):
         lua = LuaRuntime(unpack_returned_tuples=True)
         lua.execute(
             """
@@ -526,7 +533,10 @@ class RecipientAndSendingTests(unittest.TestCase):
                 refreshCalls = 0,
                 scheduleCalls = 0,
                 statusCalls = 0,
+                sendCalls = 0,
             }
+            occupied = true
+            function firstSendMailItemSlot() return occupied and 1 or nil end
             function mod:RefreshSendQueueGUI()
                 self.refreshCalls = self.refreshCalls + 1
             end
@@ -534,13 +544,16 @@ class RecipientAndSendingTests(unittest.TestCase):
                 self.statusCalls = self.statusCalls + 1
             end
             function mod:ScheduleTimer(name, delay, cod)
-                assert(name == "Send")
+                assert(name == "ContinueBulkSend")
                 assert(delay == 0.1)
                 self.scheduleCalls = self.scheduleCalls + 1
             end
+            function mod:Send()
+                self.sendCalls = self.sendCalls + 1
+            end
             """
         )
-        lua.execute(extract("function mod:MAIL_SEND_SUCCESS", "function mod:SECURE_TRANSFER_CANCEL"))
+        lua.execute(extract("local SLOT_CLEAR_DELAY", "function mod:SECURE_TRANSFER_CANCEL"))
 
         lua.globals().mod.MAIL_SEND_SUCCESS(lua.globals().mod)
 
@@ -549,6 +562,12 @@ class RecipientAndSendingTests(unittest.TestCase):
         self.assertEqual(lua.globals().mod["statusCalls"], 1)
         self.assertEqual(lua.globals().mod["_sendRemaining"], 3)
         self.assertEqual(lua.globals().mod["_pendingSendCount"], 0)
+
+        lua.execute("mod:ContinueBulkSend()")
+        self.assertEqual(lua.globals().mod["sendCalls"], 0)
+        self.assertEqual(lua.globals().mod["scheduleCalls"], 2)
+        lua.execute("occupied = false; mod:ContinueBulkSend()")
+        self.assertEqual(lua.globals().mod["sendCalls"], 1)
 
 
 class QueueWindowLayoutTests(unittest.TestCase):
